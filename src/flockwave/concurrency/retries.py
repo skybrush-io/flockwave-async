@@ -1,238 +1,303 @@
-"""Classes for retry policies and a helper function to execute a fallible
-operation with a retry policy.
+"""Retry policies and a helper function to execute a fallible operation with
+retries.
+
+The module separates two concerns with different lifetimes:
+
+- A `RetryPolicy` is an immutable description of the timeouts of the attempts of
+  a single operation. Policies have no state and can be shared freely.
+
+- An `AdaptiveTimeout` adapts the timeout of the first attempt of operations on a
+  single link to the outcome of earlier attempts. `TCPRetransmissionTimeout`
+  implements the algorithm of TCP: it derives the timeout from the estimate of an
+  `RTTEstimator`, and keeps a backed-off timeout until a valid round-trip time
+  sample arrives (RFC 6298).
+
+`run_with_retries()` ties them together. Use one `AdaptiveTimeout` for each link,
+shared by every operation on that link. For operations where the concept of a
+link does not make sense, use `None` as the adaptive timeout.
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from dataclasses import dataclass
 from typing import TypeVar
 
 from anyio import current_time, fail_after
 
-__all__ = ("RetryPolicy", "FixedRetryPolicy", "run_with_retries")
+from .utils import RTTEstimator
+
+__all__ = (
+    "AdaptiveTimeout",
+    "ExponentialBackoffPolicy",
+    "FixedRetryPolicy",
+    "RetryPolicy",
+    "run_with_retries",
+    "TCPRetransmissionTimeout",
+)
 
 
+@dataclass(frozen=True)
 class RetryPolicy(ABC):
-    """A policy for retrying an operation that may possibly time out.
+    """Immutable description of the timeouts of the attempts of an operation.
 
-    This class encapsulates the logic for determining how many retries to perform,
-    the timeout for each retry, and how to handle failures.
-
-    You can re-use the same policy for multiple _related_ operations to allow
-    for adaptive timeouts based on the success or failure of previous attempts.
-
-    Do not re-use the same policy for unrelated operations; create a factory
-    function that returns a new instance of the policy for each unrelated
-    operation.
+    Policies have no state. You can share the same policy between any number of
+    operations, including concurrent ones.
     """
 
     @abstractmethod
-    def notify_start(self) -> float:
-        """Notifies the policy that a new operation is starting.
+    def propose_timeouts(self, initial: float | None = None) -> Iterator[float]:
+        """Proposes the timeout of each attempt of a single operation.
 
-        Returns:
-            the initial timeout of the first attempt of the operation.
-        """
-        ...
-
-    @abstractmethod
-    def notify_finished(self, retries_needed: int, rtt: float | None) -> None:
-        """Handles the case when the operation finished (either successfully or
-        by throwing an exception).
+        Each call returns a new iterator that holds the state of one operation.
+        The operation gives up when the iterator is exhausted.
 
         Args:
-            retries_needed: The number of retries that were needed to succeed.
-                Zero means that the operation finished on the first try.
-            rtt: The round-trip time of the operation, if known. The round-trip
-                time is the time it took to complete the operation, including any
-                retries. May be used to adjust future timeouts or retry logic.
-        """
-        ...
+            initial: the timeout of the first attempt, typically the value of an
+                `AdaptiveTimeout`. ``None`` means that the policy chooses the first
+                timeout on its own.
 
-    @abstractmethod
-    def notify_timeout(self) -> float | None:
-        """Handles a timeout in the operation.
-
-        Returns:
-            The suggested timeout for the next retry, or None if no more retries
-            should be attempted.
+        Yields:
+            the timeout of each attempt, in seconds
         """
         ...
 
 
+@dataclass(frozen=True)
 class FixedRetryPolicy(RetryPolicy):
-    """A retry policy that retries the operation a fixed number of times, with a
-    fixed timeout between attempts.
+    """A retry policy that retries the operation a fixed number of times with the
+    same timeout for each attempt.
+    """
+
+    timeout: float
+    """The timeout of each attempt, in seconds, if no initial timeout is provided
+    to the call to `propose_timeouts()`.
     """
 
     max_retries: int
-    """The number of retries to perform."""
+    """The maximum number of retries after the first attempt."""
+
+    def propose_timeouts(self, initial: float | None = None) -> Iterator[float]:
+        timeout = self.timeout if initial is None else initial
+        for _ in range(self.max_retries + 1):
+            yield timeout
+
+
+@dataclass(frozen=True)
+class ExponentialBackoffPolicy(RetryPolicy):
+    """A retry policy that multiplies the timeout by a constant factor after each
+    attempt, optionally capped by a maximum timeout value.
+    """
 
     timeout: float
-    """The timeout for each retry in seconds."""
+    """The timeout of the first attempt, in seconds, if no initial timeout is provided
+    in the call to `propose_timeouts()`.
+    """
 
-    _remaining: int
-    """The number of retries remaining."""
-
-    def __init__(self, *, max_retries: int, timeout: float):
-        self.max_retries = max_retries
-        self.timeout = timeout
-        self.notify_start()
-
-    def notify_start(self) -> float:
-        self._remaining = self.max_retries
-        return self.timeout
-
-    def notify_finished(self, retries_needed: int, rtt: float | None) -> None:
-        pass
-
-    def notify_timeout(self):
-        if self._remaining > 0:
-            self._remaining -= 1
-            return self.timeout
-        else:
-            return None
-
-
-class ExponentialBackoffPolicy(RetryPolicy):
-    """A retry policy that retries the operation with an exponential backoff."""
-
-    max_retries: int | None
-    """The number of retries to perform; ``None`` means unlimited retries."""
-
-    base_timeout: float
-    """The base timeout for the first attempt in seconds."""
+    max_retries: int | None = None
+    """The number of retries after the first attempt; ``None`` means unlimited
+    retries.
+    """
 
     scale_factor: float = 2.0
-    """The factor by which the timeout is multiplied after each retry."""
+    """The factor by which the timeout is multiplied after each attempt."""
 
     max_timeout: float | None = None
-    """The maximum timeout for the retries, if any."""
+    """The maximum timeout of any attempt, in seconds, including the first one.
+    ``None`` means no upper limit.
+    """
 
-    _remaining: float
-    """The number of retries remaining."""
+    def propose_timeouts(self, initial: float | None = None) -> Iterator[float]:
+        timeout = self._clamp(self.timeout if initial is None else initial)
+        retries = 0
+        while True:
+            yield timeout
+            if self.max_retries is not None and retries >= self.max_retries:
+                return
+            retries += 1
+            timeout = self._clamp(timeout * self.scale_factor)
 
-    _next_timeout: float
-    """The timeout for the next retry in seconds."""
+    def _clamp(self, timeout: float) -> float:
+        return (
+            min(timeout, self.max_timeout) if self.max_timeout is not None else timeout
+        )
+
+
+class AdaptiveTimeout(ABC):
+    """Interface of objects that adapt the timeout of the first attempt of
+    operations on a single link to the outcome of earlier attempts.
+
+    `run_with_retries()` reads `value` before the first attempt of an operation,
+    calls `notify_attempt()` before each attempt and calls `notify_success()` when
+    the operation succeeds. Several operations may use the same object at the
+    same time.
+    """
+
+    @property
+    @abstractmethod
+    def value(self) -> float | None:
+        """The timeout of the first attempt of the next operation, in seconds;
+        ``None`` lets the retry policy choose it.
+        """
+        ...
+
+    @abstractmethod
+    def notify_attempt(self, timeout: float) -> None:
+        """Notifies the object that a new attempt of an operation is about to
+        start.
+
+        Args:
+            timeout: the timeout of the attempt, in seconds
+        """
+        ...
+
+    @abstractmethod
+    def notify_success(self, rtt: float, *, retries: int) -> None:
+        """Notifies the object that an operation finished successfully.
+
+        Args:
+            rtt: the time elapsed between the start of the first attempt and the
+                reply, in seconds
+            retries: the number of retries that the operation needed
+        """
+        ...
+
+
+class TCPRetransmissionTimeout(AdaptiveTimeout):
+    """Derives the timeout of the first attempt of operations on a single link
+    from an `RTTEstimator`, as described in sections 2 and 5 of RFC 6298.
+
+    The timeout is SRTT + max(G, K * RTTVAR), limited to the range from
+    `min_timeout` to `max_timeout`, where G is the clock granularity.
+
+    When an attempt with a longer timeout starts, typically a retry after a
+    timeout, its timeout becomes the value of this object. It stays in effect
+    until an operation without retries provides a valid round-trip time sample.
+    Without this rule, a round-trip time above the first timeout would make every
+    operation time out once, and retried operations never provide samples.
+    Several concurrent attempts raise the value to the longest of their timeouts
+    instead of compounding.
+
+    Share one instance between every operation on the same link, and use separate
+    instances for separate links.
+    """
+
+    estimator: RTTEstimator
+    """The estimator of the round-trip time of the link."""
+
+    min_timeout: float
+    """The minimum timeout derived from the estimator, in seconds."""
+
+    max_timeout: float | None
+    """The maximum timeout, in seconds; ``None`` means no limit."""
+
+    k: float
+    """The multiplier of RTTVAR in the timeout formula."""
+
+    granularity: float
+    """The clock granularity, in seconds."""
+
+    _backed_off: float | None
+    """The longest timeout of the attempts since the last valid sample, if it is
+    longer than the timeout derived from the estimator.
+    """
 
     def __init__(
         self,
         *,
-        max_retries: int,
-        base_timeout: float,
-        scale_factor: float = 2.0,
+        min_timeout: float = 0.0,
         max_timeout: float | None = None,
+        k: float = 4.0,
+        granularity: float = 0.001,
+        estimator: RTTEstimator | None = None,
     ):
-        self.max_retries = max_retries
-        self.scale_factor = scale_factor
-        self.max_timeout = max_timeout
-        self._set_base_timeout(base_timeout)
-        self.notify_start()
+        """Constructor.
 
-    def _set_base_timeout(self, value: float) -> None:
-        if self.max_timeout is not None and value > self.max_timeout:
-            self.base_timeout = self.max_timeout
-        else:
-            self.base_timeout = value
-
-    def notify_start(self) -> float:
-        self._remaining = (
-            self.max_retries if self.max_retries is not None else float("inf")
-        )
-        self._next_timeout = self.base_timeout
-        return self._next_timeout
-
-    def notify_finished(self, retries_needed: int, rtt: float | None) -> None:
-        pass
-
-    def notify_timeout(self) -> float | None:
-        if self._remaining > 0:
-            self._next_timeout *= self.scale_factor
-            if self.max_timeout is not None:
-                self._next_timeout = min(self._next_timeout, self.max_timeout)
-
-            self._remaining -= 1
-            return self._next_timeout
-        else:
-            return None
-
-
-class AdaptiveExponentialBackoffPolicy(ExponentialBackoffPolicy):
-    """An adaptive exponential backoff policy that adjusts the initial timeout
-    based on the round-trip time of the operation.
-
-    This policy can be used to implement a policy that is similar to how TCP
-    connections handle retransmissions (see RFC 6298). The initial timeout is
-    set based on a smoothed round-trip time estimate, which is updated with each
-    successful operation _that required no retries_.
-
-    The initial timeout is set to be SRTT + max(4 * RTTVAR, G) where SRTT is
-    the smoothed round-trip estimate, RTTVAR is the RTT variance and G is the
-    clock granularity. SRTT is initialized with RTT after the first successful
-    operation, while RTTVAR is initialized with RTT/2. Further updates are
-    performed according to the following formula:
-
-        RTTVAR = (1 - beta) * RTTVAR + beta * abs(SRTT - RTT)
-        SRTT = (1 - alpha) * SRTT + alpha * RTT
-
-    where alpha and beta are constants that control the smoothing. The default
-    values are alpha = 1/8 and beta = 1/4, which are the same as the
-    ones used in TCP.
-    """
-
-    alpha: float = 1 / 8.0
-    """The smoothing factor for the SRTT estimate."""
-
-    beta: float = 1 / 4.0
-    """The smoothing factor for the RTTVAR estimate."""
-
-    min_timeout: float
-    """The minimum timeout, set as half of the base timeout by default (but can
-    be overridden by the user).
-    """
-
-    _srtt_initialized: bool = False
-    _srtt: float = 0.0
-    _rttvar: float = 0.0
-
-    def __init__(self, *args, **kwds):
-        super().__init__(*args, **kwds)
-        self.min_timeout = self.base_timeout / 2
-
-    def notify_finished(self, retries_needed: int, rtt: float | None) -> None:
-        if rtt is not None and retries_needed == 0:
-            self._update_state(rtt)
-
-        super().notify_finished(retries_needed, rtt)
-
-    def _update_state(self, rtt: float) -> None:
-        """Updates the state variables of the policy based on the round-trip
-        time of the last operation.
+        Args:
+            min_timeout: the minimum timeout derived from the estimator, in
+                seconds
+            max_timeout: the maximum timeout, in seconds; ``None`` means no limit
+            k: the multiplier of RTTVAR in the timeout formula
+            granularity: the clock granularity, in seconds
+            estimator: the estimator of the round-trip time of the link; ``None``
+                creates a new one
         """
-        if not self._srtt_initialized:
-            self._srtt = rtt
-            self._rttvar = rtt / 2.0
-            self._srtt_initialized = True
-        else:
-            self._rttvar = (1 - self.beta) * self._rttvar + self.beta * abs(
-                self._srtt - rtt
-            )
-            self._srtt = (1 - self.alpha) * self._srtt + self.alpha * rtt
+        self.estimator = estimator if estimator is not None else RTTEstimator()
+        self.min_timeout = min_timeout
+        self.max_timeout = max_timeout
+        self.k = k
+        self.granularity = granularity
+        self._backed_off = None
 
-        granularity = 0.001
-        self._set_base_timeout(
-            max(self._srtt + max(4 * self._rttvar, granularity), self.min_timeout)
-        )
+    @property
+    def value(self) -> float | None:
+        """The timeout of the first attempt of the next operation, in seconds;
+        ``None`` if there were no attempts and no samples yet.
+        """
+        if self._backed_off is not None:
+            return self._backed_off
+        return self._get_estimated_timeout()
+
+    def notify_attempt(self, timeout: float) -> None:
+        """Notifies the object that a new attempt of an operation is about to
+        start.
+
+        Args:
+            timeout: the timeout of the attempt, in seconds
+        """
+        current = self.value
+        if current is None or timeout > current:
+            self._backed_off = self._clamp(timeout)
+
+    def notify_success(self, rtt: float, *, retries: int) -> None:
+        """Notifies the object that an operation finished successfully.
+
+        Following Karn's algorithm, only operations without retries provide valid
+        round-trip time samples: the reply of a retried operation cannot be
+        matched to the attempt that triggered it. A valid sample updates the
+        estimator and replaces any backed-off timeout with the estimate.
+
+        Args:
+            rtt: the time elapsed between the start of the first attempt and the
+                reply, in seconds
+            retries: the number of retries that the operation needed
+        """
+        if retries == 0:
+            self.estimator.add_sample(rtt)
+            self._backed_off = None
+
+    def _clamp(self, timeout: float) -> float:
+        if self.max_timeout is not None:
+            timeout = min(timeout, self.max_timeout)
+        return timeout
+
+    def _get_estimated_timeout(self) -> float | None:
+        srtt, rttvar = self.estimator.srtt, self.estimator.rttvar
+        if srtt is None or rttvar is None:
+            return None
+        timeout = srtt + max(self.granularity, self.k * rttvar)
+        return self._clamp(max(timeout, self.min_timeout))
 
 
 T = TypeVar("T")
 
 
-async def run_with_retries(func: Callable[[], Awaitable[T]], policy: RetryPolicy) -> T:
+async def run_with_retries(
+    func: Callable[[], Awaitable[T]],
+    policy: RetryPolicy,
+    *,
+    adaptive_timeout: AdaptiveTimeout | None = None,
+) -> T:
     """Runs an async function with retries according to the given policy.
+
+    The function may be called concurrently with the same policy and the same
+    adaptive timeout. Each call has its own retry budget.
 
     Args:
         func: The async function to run.
-        policy: The retry policy to use.
+        policy: The retry policy that proposes the timeout of each attempt.
+        adaptive_timeout: The adaptive timeout of the link that the function
+            communicates over. When given, it provides the timeout of the first
+            attempt and learns from every attempt and every success.
 
     Returns:
         The result of the function if it succeeds.
@@ -240,22 +305,23 @@ async def run_with_retries(func: Callable[[], Awaitable[T]], policy: RetryPolicy
     Raises:
         TimeoutError: If the function fails after all retries.
     """
-    timeout = policy.notify_start()
+    initial = adaptive_timeout.value if adaptive_timeout is not None else None
     retries = 0
+    error: TimeoutError | None = None
 
     start = current_time()
-    while True:
+    for timeout in policy.propose_timeouts(initial):
+        if adaptive_timeout is not None:
+            adaptive_timeout.notify_attempt(timeout)
         try:
             with fail_after(timeout):
                 result = await func()
-
-        except TimeoutError:
+        except TimeoutError as ex:
+            error = ex
             retries += 1
-            timeout = policy.notify_timeout()
-            if timeout is None:
-                raise
-
         else:
-            rtt = current_time() - start
-            policy.notify_finished(retries, rtt)
+            if adaptive_timeout is not None:
+                adaptive_timeout.notify_success(current_time() - start, retries=retries)
             return result
+
+    raise error or TimeoutError("The retry policy proposed no attempts")

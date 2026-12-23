@@ -6,18 +6,20 @@ from .future import Future, FutureCancelled, FutureMap
 from .gather import gather
 from .race import race
 from .retries import (
-    AdaptiveExponentialBackoffPolicy,
+    AdaptiveTimeout,
     ExponentialBackoffPolicy,
     FixedRetryPolicy,
     RetryPolicy,
+    TCPRetransmissionTimeout,
     run_with_retries,
 )
 from .scheduler import Job, Scheduler
 from .tasks import AwaitableCancelScope, CancellableTaskGroup, cancellable
+from .utils import RTTEstimator
 from .watchdog import Watchdog, use_watchdog
 
 __all__ = (
-    "AdaptiveExponentialBackoffPolicy",
+    "AdaptiveTimeout",
     "AsyncBundler",
     "AwaitableCancelScope",
     "cancellable",
@@ -33,8 +35,10 @@ __all__ = (
     "Job",
     "race",
     "RetryPolicy",
+    "RTTEstimator",
     "run_with_retries",
     "Scheduler",
+    "TCPRetransmissionTimeout",
     "use_watchdog",
     "Watchdog",
 )

@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Breaking changes
+
+- Retry policies are now immutable and propose the timeouts of each attempt with
+  `propose_timeouts()`. They can be shared freely, including between concurrent
+  `run_with_retries()` calls. The `notify_*` methods of `RetryPolicy` were removed.
+
+- `AdaptiveExponentialBackoffPolicy` was replaced by `RTTEstimator` and
+  `TCPRetransmissionTimeout`. Pass a `TCPRetransmissionTimeout`, or any other
+  `AdaptiveTimeout`, to `run_with_retries()` with the `adaptive_timeout=...` keyword
+  argument to adapt the timeouts to the round-trip time of a link.
+
+### Fixed
+
+- Adaptive timeouts now keep a backed-off timeout until a valid round-trip time
+  sample arrives, as RFC 6298 requires. Before, a round-trip time above the
+  initial timeout made every operation time out once.
+
 ## [3.0.0] - 2026-05-08
 
 ### Breaking changes
